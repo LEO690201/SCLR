@@ -1,0 +1,25 @@
+__pycache__/
+*.py[cod]
+*.so
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.DS_Store
+
+# External model source and weights
+/external/
+/data/
+/checkpoints/
+
+# Generated artifacts
+/outputs/
+/logs/
+/demo/results/
+/demo/videos/
+/demo/frames/
+/demo/data/
+
+# Local environment files
+.env
+*.local.env
+
