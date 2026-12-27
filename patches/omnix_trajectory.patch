@@ -1,0 +1,1432 @@
+--- a/src/models/components/trajectory.py
++++ b/src/models/components/trajectory.py
+@@ -1,3 +1,4 @@
++import numpy as np
+ import torch
+ import torch.nn.functional as F
+ from torch.nn.init import constant_, xavier_uniform_
+@@ -11,10 +12,213 @@
+ import sys
+ 
+ from models.ops.functions.ms_deform_attn_func import MSDeformAttnFunction
++import os  # dynamo-traceable
++
++def _hat3(w):
++    z = torch.zeros_like(w[..., 0])
++    return torch.stack([torch.stack([z, -w[..., 2], w[..., 1]], -1),
++                        torch.stack([w[..., 2], z, -w[..., 0]], -1),
++                        torch.stack([-w[..., 1], w[..., 0], z], -1)], -2)
++
++def _so3_exp(w):
++    th = w.norm(dim=-1, keepdim=True)
++    K = _hat3(w)
++    I = torch.eye(3, device=w.device, dtype=w.dtype).expand_as(K)
++    small = th < 1e-8
++    thc = th.clamp_min(1e-9)
++    a = torch.where(small, torch.ones_like(th), torch.sin(th) / thc)
++    bb = torch.where(small, 0.5 * th, (1 - torch.cos(th)) / thc ** 2)
++    return I + a.unsqueeze(-1) * K + bb.unsqueeze(-1) * (K @ K)
++
++def _so3_log(R):
++    tr = R[..., 0, 0] + R[..., 1, 1] + R[..., 2, 2]
++    th = torch.acos(((tr - 1) / 2).clamp(-1, 1))
++    v = torch.stack([R[..., 2, 1] - R[..., 1, 2], R[..., 0, 2] - R[..., 2, 0],
++                     R[..., 1, 0] - R[..., 0, 1]], -1)
++    sc = th / (2 * torch.sin(th).clamp_min(1e-9))
++    out = v * sc.unsqueeze(-1)
++    return torch.where((th < 1e-7).unsqueeze(-1), v * 0.5, out)
++
++def _Vmat(w):
++    th = w.norm(dim=-1, keepdim=True); K = _hat3(w)
++    I = torch.eye(3, device=w.device, dtype=w.dtype).expand_as(K)
++    small = th < 1e-8; thc = th.clamp_min(1e-9)
++    a = torch.where(small, 0.5 * torch.ones_like(th), (1 - torch.cos(th)) / thc ** 2)
++    bb = torch.where(small, (1.0 / 6.0) * torch.ones_like(th), (th - torch.sin(th)) / thc ** 3)
++    return I + a.unsqueeze(-1) * K + bb.unsqueeze(-1) * (K @ K)
++
++def _Vinv(w):
++    th = w.norm(dim=-1, keepdim=True); K = _hat3(w)
++    I = torch.eye(3, device=w.device, dtype=w.dtype).expand_as(K)
++    thc = th.clamp_min(1e-9)
++    c2 = (1 - (th / 2) / torch.tan(th / 2).clamp_min(1e-9)) / thc ** 2
++    c2 = torch.where(th < 1e-8, torch.full_like(th, 1.0 / 12.0), c2)
++    return I - 0.5 * K + c2.unsqueeze(-1) * (K @ K)
++
++def _se3_log(R, t):
++    w = _so3_log(R)
++    return w, torch.einsum("...ij,...j->...i", _Vinv(w), t)
++
++def _se3_exp(w, v):
++    return _so3_exp(w), torch.einsum("...ij,...j->...i", _Vmat(w), v)
++
++
++
++# 研究/方法开关: 由外部脚本写入 {'beta':[b,im,H,W,28], 'B':[28,dim]}
++_BETA_BUF = {}
+ # from src.models.components.custom_attention import fixed_offset_similarity_cuda_op, fixed_offset_attention_op
+ 
+ # motion vector weighting, use fixed offset attention / ms_deform
+ 
++# r121: query-only 稀疏轨迹(由 bench 每个 clip 设置 query 像素索引)
++_QBUF = {}
++_SPARSE_DONE = {"v": False}
++_DZ_BUF = {"add": None}
++_GATE_FREEZE = {"v": None}
++_COEFF_M = [0]
++_TILE = {"on": False, "y0": 0, "x0": 0, "H": 0, "W": 0}   # r325: 像素 tile 流式   # r312: 冻结动态门控(用于"只改运动"的干净实验)   # r298: 门二用 —— 采样后的低维码注入点（默认 None，不影响任何既有结果）
++_DYN_DIAG = {}   # r168: 诊断用, 保存真实动态掩码
++
++
++def _cheb_anchor_sel(mot, t, M, delta=2, passes=2, max_pix=48, mode="max"):
++    """Chebyshev(min-max) 贪心放置：在 |s_i-u_i|<=delta 的约束下最小化**最大**时刻残差。
++
++    mode="max" : 目标 = 每一时刻残差在像素上的 P90（近似 max），再对所有时刻取 max
++    """
++    x = mot.detach().reshape(-1, t, mot.shape[-1]).float()
++    if x.shape[0] > max_pix:
++        st = max(1, x.shape[0] // max_pix); x = x[::st][:max_pix]
++    base = [int(round(v)) for v in torch.linspace(0, t - 1, M).tolist()]
++    base[0], base[-1] = 0, t - 1
++    dev_ = x.device
++    ar = torch.arange(t, device=dev_, dtype=torch.float32)
++
++    def _obj(sel_list):
++        s_ = torch.tensor(sorted(sel_list), device=dev_, dtype=torch.float32)
++        pos = torch.searchsorted(s_, ar, right=True).clamp(1, len(s_) - 1)
++        lo = s_[pos - 1]; hi = s_[pos]
++        u = ((ar - lo) / (hi - lo).clamp_min(1e-9)).clamp(0, 1)
++        rec = (1 - u)[None, :, None] * x[:, (pos - 1).long(), :] + u[None, :, None] * x[:, pos.long(), :]
++        per_pix = (rec - x).abs().mean(-1)                  # [N, t]
++        per_t = torch.quantile(per_pix, 0.9, dim=0)         # [t] 近似 max（对像素）
++        return float(per_t.max().item())
++
++    sel = list(base); best = _obj(sel)
++    for _ in range(max(passes, 1)):
++        improved = False
++        for i in range(1, len(sel) - 1):
++            lo_b = max(sel[i - 1] + 1, base[i] - delta)
++            hi_b = min(sel[i + 1] - 1, base[i] + delta)
++            if hi_b < lo_b:
++                continue
++            cur = sel[i]; best_local = cur; best_val = best
++            for cand in range(lo_b, hi_b + 1):
++                if cand == cur: continue
++                trial = list(sel); trial[i] = cand
++                v = _obj(trial)
++                if v < best_val - 1e-9:
++                    best_val = v; best_local = cand
++            if best_local != cur:
++                sel[i] = best_local; best = best_val; improved = True
++        if not improved: break
++    return sorted(sel)
++
++
++def _lin_resid(x, sel_list, t):
++    """给定锚点集合，返回每个时刻的平均线性重建残差 [t]（x:[N,t,d]）"""
++    dev = x.device
++    ar = torch.arange(t, device=dev, dtype=torch.float32)
++    s_ = torch.tensor(sorted(sel_list), device=dev, dtype=torch.float32)
++    pos = torch.searchsorted(s_, ar, right=True).clamp(1, len(s_) - 1)
++    lo = s_[pos - 1]; hi = s_[pos]
++    u = ((ar - lo) / (hi - lo).clamp_min(1e-9)).clamp(0, 1)
++    rec = (1 - u)[None, :, None] * x[:, (pos - 1).long(), :] + u[None, :, None] * x[:, pos.long(), :]
++    return (rec - x).abs().mean(dim=(0, 2))
++
++
++def _jitter_anchor_sel(mot, t, M, delta=1, passes=2, max_pix=48):
++    """以均匀网格为骨架的有界贪心抖动（坐标下降），保证近似均匀 => 重建算子良态。
++
++    目标：在 |s_i - u_i| <= delta 且严格递增的约束下，最小化平均线性重建残差。
++    """
++    x = mot.detach().reshape(-1, t, mot.shape[-1]).float()
++    if x.shape[0] > max_pix:
++        st = max(1, x.shape[0] // max_pix); x = x[::st][:max_pix]
++    base = [int(round(v)) for v in torch.linspace(0, t - 1, M).tolist()]
++    base[0], base[-1] = 0, t - 1
++    sel = list(base)
++    best = float(_lin_resid(x, sel, t).mean().item())
++    for _ in range(max(passes, 1)):
++        improved = False
++        for i in range(1, len(sel) - 1):
++            lo_b = max(sel[i - 1] + 1, base[i] - delta)
++            hi_b = min(sel[i + 1] - 1, base[i] + delta)
++            if hi_b < lo_b:
++                continue
++            cur = sel[i]; best_local = cur; best_val = best
++            for cand in range(lo_b, hi_b + 1):
++                if cand == cur:
++                    continue
++                trial = list(sel); trial[i] = cand
++                v = float(_lin_resid(x, trial, t).mean().item())
++                if v < best_val - 1e-9:
++                    best_val = v; best_local = cand
++            if best_local != cur:
++                sel[i] = best_local; best = best_val; improved = True
++        if not improved:
++            break
++    return sorted(sel)
++
++
++def _greedy_anchor_sel(mot, t, M, min_gap=None, max_pix=64):
++    """贪心残差引导的锚点选择（knot insertion + 最小间距约束）。
++
++    mot: [..., t, 9] 稠密运动系数（任意前导维，内部会被摊平并抽样）
++    返回: sorted list[int]，长度 min(M, t)，且首末必为 0 与 t-1。
++    """
++    import math
++    x = mot.detach().reshape(-1, t, mot.shape[-1]).float()
++    if x.shape[0] > max_pix:                       # 抽样像素，控制开销
++        st = max(1, x.shape[0] // max_pix)
++        x = x[::st][:max_pix]
++    if min_gap is None:
++        min_gap = max(1, int(round((t - 1) / max(M - 1, 1) * 0.75)))
++    dev = x.device
++    sel = [0, t - 1] if M > 1 else [0]
++    sel = sorted(set(sel))
++    ar = torch.arange(t, device=dev, dtype=torch.float32)
++
++    def _residual(sel_list):
++        s_ = torch.tensor(sorted(sel_list), device=dev, dtype=torch.float32)
++        # 线性插值权重：对每个时刻找左右锚点
++        pos = torch.searchsorted(s_, ar, right=True).clamp(1, len(s_) - 1)
++        lo = s_[pos - 1]; hi = s_[pos]
++        u = ((ar - lo) / (hi - lo).clamp_min(1e-9)).clamp(0, 1)
++        rec = (1 - u)[None, :, None] * x[:, (pos - 1).long(), :] + u[None, :, None] * x[:, pos.long(), :]
++        return (rec - x).abs().mean(dim=(0, 2))     # [t]
++
++    while len(sel) < min(M, t):
++        r = _residual(sel)
++        mask = torch.ones(t, device=dev)
++        for s_ in sel:
++            a = max(0, s_ - min_gap); b = min(t - 1, s_ + min_gap)
++            mask[a:b + 1] = 0
++        if float(mask.sum()) <= 0:
++            # 间距约束已无法再加点 => 放宽到"未被占用"即可
++            mask = torch.ones(t, device=dev)
++            for s_ in sel:
++                mask[s_] = 0
++            if float(mask.sum()) <= 0:
++                break
++        r = r * mask
++        nxt = int(torch.argmax(r).item())
++        if nxt in sel:
++            break
++        sel.append(nxt)
++        sel = sorted(sel)
++    return sel
++
++
+ class TrajectoryMod(torch.nn.Module):
+     """Trajectory Generator"""
+ 
+@@ -58,7 +262,9 @@
+             self.motion_proj = nn.Linear(motion_dim, 9)
+             torch.nn.init.zeros_(self.motion_proj.weight)
+ 
+-    def forward(self, pts3d, offset_output, motion_field_list=None, dynamic_token_info=None, time_info=None):
++    def forward(self, pts3d, offset_output, motion_field_list=None, dynamic_token_info=None, time_info=None,
++                motion_field_anchor_list=None, target_W=None):
++        globals()["_TRAJ_XYZ_T"] = None   # r17hj: 每次前向先清空 XYZ 缓存
+         """
+         Args:
+             motion_field_list: list, [b im t (hh ww) c]
+@@ -74,7 +280,9 @@
+         """
+ 
+         b, im, h, w, _ = pts3d.shape
+-        t = motion_field_list[0].shape[2]
++        _coeff0 = (os.environ.get("OMNIX_COEFF_DOMAIN", "0") == "1"
++                   and motion_field_anchor_list is not None and target_W is not None)
++        t = int(target_W.shape[0]) if _coeff0 else motion_field_list[0].shape[2]
+         hp = h // self.patch_size
+         wp = w // self.patch_size
+         resize_factor = self.resize_factor
+@@ -86,7 +294,23 @@
+             
+         sampling_weights = offset_output["sampling_weights"]
+         sampling_weights = rearrange(sampling_weights, "b im h w (nl np) -> b im h w nl np", h=h, w=w, nl=num_level, np=self.num_point)
+-        motion_field_list = [rearrange(motion_field, (" b im t (hp wp) c -> b im hp wp (t c)"), hp=hp*resize_factor, wp=wp*resize_factor) for motion_field in motion_field_list]
++        _coeff = _coeff0
++        _M = 0
++        if _coeff:
++            # 系数域：把 M 个锚点折进通道维（而非 T），MSDA 只搬 m*c 个通道
++            _M = int(motion_field_anchor_list[0].shape[2])
++            _n = int(motion_field_anchor_list[0].shape[3])
++            _hp, _wp = hp * resize_factor, wp * resize_factor
++            if _hp * _wp != _n or _hp == 0 or _wp == 0:
++                # 兜底：网格尺寸推断失败时，退化为 1×n（只为跑通；采样坐标仍按 offset 归一化）
++                _hp, _wp = 1, _n
++            _COEFF_M[0] = _M
++            print("[coeff1] n=%d grid=%dx%d M=%d t=%d" % (_n, _hp, _wp, _M, t), flush=True)
++            motion_field_list = [rearrange(mf, "b im m (hp wp) c -> b im hp wp (m c)",
++                                           hp=_hp, wp=_wp)
++                                 for mf in motion_field_anchor_list]
++        else:
++            motion_field_list = [rearrange(motion_field, (" b im t (hp wp) c -> b im hp wp (t c)"), hp=hp*resize_factor, wp=wp*resize_factor) for motion_field in motion_field_list]
+ 
+         # concat dynamic_score / dynamic_mask
+         if self.interpolate_dynamic_mask:
+@@ -97,75 +321,504 @@
+ 
+         motion_field_list = [torch.cat([motion_field, dynamic_input.unsqueeze(-1)], dim=-1) for motion_field in motion_field_list]
+ 
+-        fixed_offset_weighted_values = None
+-        if len(self.fixed_offset_level) > 0:
+-            fixed_offset_motion_field_list = []
+-            fixed_offset_sampling_weights = []
++        # ---- 研究/方法开关: 若外部提供 28 维响应系数 beta, 则**跳过整套可变形采样** ----
++        _beta_used = False
++        if _BETA_BUF.get("y") is not None:
++            # 直接注入消费输入(用于 γ 固定坐标重建的精确性/指标验证)
++            weighted_values = _BETA_BUF["y"].to(weighted_values.device, torch.float32)                 if not torch.is_tensor(_BETA_BUF["y"]) else _BETA_BUF["y"].float()
++            _beta_used = True
++        elif _BETA_BUF.get("beta") is not None:
++            _bt = _BETA_BUF["beta"].float()          # 与原采样算子一致: fp32
++            _Bm = _BETA_BUF["B"].to(_bt.device).float()
++            weighted_values = (_bt.reshape(-1, _bt.shape[-1]) @ _Bm).reshape(
++                _bt.shape[0], _bt.shape[1], _bt.shape[2], _bt.shape[3], -1)
++            _beta_used = True
++            if not _BETA_BUF.get("quiet"):
++                print("[beta-path] 跳过可变形采样, 用 beta·B 重建消费输入", flush=True)
++        if not _beta_used:
++            fixed_offset_weighted_values = None
++            if len(self.fixed_offset_level) > 0:
++                fixed_offset_motion_field_list = []
++                fixed_offset_sampling_weights = []
+             
+-            for level_idx in self.fixed_offset_level:
+-                fixed_offset_motion_field_list.append(motion_field_list[level_idx])
+-                fixed_offset_sampling_weights.append(sampling_weights[:, :, :, :, level_idx])
+-            fixed_offset_sampling_weights = torch.stack(fixed_offset_sampling_weights, dim=4)
++                for level_idx in self.fixed_offset_level:
++                    fixed_offset_motion_field_list.append(motion_field_list[level_idx])
++                    fixed_offset_sampling_weights.append(sampling_weights[:, :, :, :, level_idx])
++                fixed_offset_sampling_weights = torch.stack(fixed_offset_sampling_weights, dim=4)
+             
+-            if self.use_checkpointing:
+-                fixed_offset_weighted_values = checkpoint(
+-                    lambda *args: self.fixed_offset_attention_weighted_cuda(
+-                        list(args[:-1]),  # 前面的都是 motion_field_list 的元素
+-                        args[-1]          # 最后一个是 sampling_weights
+-                    ),
+-                    *fixed_offset_motion_field_list,
+-                    fixed_offset_sampling_weights,
+-                )
+-            else:
+-                fixed_offset_weighted_values = self.fixed_offset_attention_weighted_cuda(fixed_offset_motion_field_list, fixed_offset_sampling_weights)
++                if self.training and self.use_checkpointing:   # r247: 推理时 checkpoint 是纯浪费
++                    fixed_offset_weighted_values = checkpoint(
++                        lambda *args: self.fixed_offset_attention_weighted_cuda(
++                            list(args[:-1]),  # 前面的都是 motion_field_list 的元素
++                            args[-1]          # 最后一个是 sampling_weights
++                        ),
++                        *fixed_offset_motion_field_list,
++                        fixed_offset_sampling_weights,
++                    )
++                else:
++                    fixed_offset_weighted_values = self.fixed_offset_attention_weighted_cuda(fixed_offset_motion_field_list, fixed_offset_sampling_weights)
+         
+-        ms_deform_weighted_values = None
+-        if len(self.ms_deform_level) > 0:
+-            assert "sampling_offsets" in offset_output, "msdeform_attention requires sampling_offsets"
+-            sampling_offsets = offset_output["sampling_offsets"]
+-            sampling_offsets = rearrange(sampling_offsets, "b im h w (nl np d) -> b im h w nl np d", nl=len(self.ms_deform_level), np=self.num_point, d=2)
++            ms_deform_weighted_values = None
++            if len(self.ms_deform_level) > 0:
++                assert "sampling_offsets" in offset_output, "msdeform_attention requires sampling_offsets"
++                sampling_offsets = offset_output["sampling_offsets"]
++                sampling_offsets = rearrange(sampling_offsets, "b im h w (nl np d) -> b im h w nl np d", nl=len(self.ms_deform_level), np=self.num_point, d=2)
+             
+-            ms_deform_motion_field_list = []
+-            ms_deform_sampling_offsets, ms_deform_sampling_weights = [], []
++                ms_deform_motion_field_list = []
++                ms_deform_sampling_offsets, ms_deform_sampling_weights = [], []
+         
+-            for level_idx in self.ms_deform_level:
+-                ms_deform_motion_field_list.append(motion_field_list[level_idx])
+-                ms_deform_sampling_weights.append(sampling_weights[:, :, :, :, level_idx])
+-            ms_deform_sampling_weights = torch.stack(ms_deform_sampling_weights, dim=4)
++                for level_idx in self.ms_deform_level:
++                    ms_deform_motion_field_list.append(motion_field_list[level_idx])
++                    ms_deform_sampling_weights.append(sampling_weights[:, :, :, :, level_idx])
++                ms_deform_sampling_weights = torch.stack(ms_deform_sampling_weights, dim=4)
+             
+-            # NOTE: Pass `num_time=t` to the function
+-            if self.use_checkpointing:
+-                ms_deform_weighted_values = checkpoint(
+-                    lambda *args: self.msdeform_attention_weighted_cuda(
+-                        list(args[:-2]),  # value_list
+-                        args[-2],         # sampling_offsets
+-                        args[-1],         # sampling_weights
+-                        t                 # num_time
+-                    ),
+-                    *ms_deform_motion_field_list,
+-                    sampling_offsets,
+-                    ms_deform_sampling_weights,
+-                )
++                # NOTE: Pass `num_time=t` to the function
++                if self.training and self.use_checkpointing:   # r247: 推理时 checkpoint 是纯浪费
++                    ms_deform_weighted_values = checkpoint(
++                        lambda *args: self.msdeform_attention_weighted_cuda(
++                            list(args[:-2]),  # value_list
++                            args[-2],         # sampling_offsets
++                            args[-1],         # sampling_weights
++                            t                 # num_time
++                        ),
++                        *ms_deform_motion_field_list,
++                        sampling_offsets,
++                        ms_deform_sampling_weights,
++                    )
++                else:
++                        # r282: 系数域采样 —— 目标时间打包在最后一维 (t*9+1)。
++                        # 采样权重(offsets/weights)与目标时间无关 ⇒ A(CW) = (AC)W,
++                        # 故可先按 M 个时间系数采样(通道 9M+1), 再用 W 精确展开回 t 个时刻。
++                        _M = int(os.environ.get("OMNIX_TRAJ_COEF_RANK", "0") or 0)
++                        _rho = float(os.environ.get("OMNIX_TRAJ_COEF_ADAPT", "0") or 0)
++                        if _rho > 0 and _M > 0:
++                            # 频谱自适应时间带宽：由运动场沿时间维的能量谱决定 M
++                            # （tail energy <= 1-rho 时停止增加频率分量）
++                            with torch.no_grad():
++                                _v0 = ms_deform_motion_field_list[0]
++                                _mot0 = _v0[..., : t * 9].reshape(*_v0.shape[:-1], t, 9)
++                                _fl = _mot0.reshape(-1, t, 9)
++                                _st = max(1, _fl.shape[0] // 64)
++                                _sm = _fl[::_st][:64].float()
++                                _Fq = torch.fft.rfft(_sm, dim=1)
++                                _Pw = (_Fq.abs() ** 2).sum(-1).mean(0)
++                                _cum = torch.cumsum(_Pw, 0) / _Pw.sum().clamp_min(1e-12)
++                                _kk = int((_cum < _rho).sum().item()) + 1
++                            _M = max(2, min(_kk, _M))
++                            if not globals().get("_ADAPT_PRINTED"):
++                                globals()["_ADAPT_PRINTED"] = True
++                                print(f"[traj-adapt] rho={_rho} -> M={_M}/{t} (cap 已取)", flush=True)
++                        if 0 < _M < t:
++                            _dev = ms_deform_motion_field_list[0].device
++                            _amode = os.environ.get("OMNIX_TRAJ_ANCHOR_MODE", "uniform").lower()
++                            if _amode in ("jitter", "bounded", "refine"):
++                                with torch.no_grad():
++                                    _dj = int(os.environ.get("OMNIX_TRAJ_ANCHOR_JITTER", "1") or 1)
++                                    _v0 = ms_deform_motion_field_list[0]
++                                    _mot0 = _v0[..., : t * 9].reshape(*_v0.shape[:-1], t, 9)
++                                    _sl = _jitter_anchor_sel(_mot0, t, _M, delta=_dj)
++                                    if not globals().get("_GREEDY_PRINTED"):
++                                        globals()["_GREEDY_PRINTED"] = True
++                                        print(f"[traj-anchor] jitter sel={_sl} (t={t}, M={_M}, d={_dj})", flush=True)
++                                _sel = torch.tensor(_sl, device=_dev, dtype=torch.long)
++                            elif _amode in ("cheb", "minmax", "chebyshev"):
++                                with torch.no_grad():
++                                    _dj = int(os.environ.get("OMNIX_TRAJ_ANCHOR_JITTER", "2") or 2)
++                                    _v0 = ms_deform_motion_field_list[0]
++                                    _mot0 = _v0[..., : t * 9].reshape(*_v0.shape[:-1], t, 9)
++                                    _sl = _cheb_anchor_sel(_mot0, t, _M, delta=_dj)
++                                    if not globals().get("_GREEDY_PRINTED"):
++                                        globals()["_GREEDY_PRINTED"] = True
++                                        print(f"[traj-anchor] cheb sel={_sl} (t={t}, M={_M}, d={_dj})", flush=True)
++                                _sel = torch.tensor(_sl, device=_dev, dtype=torch.long)
++                            elif _amode in ("greedy", "resid"):
++                                # r18b: 贪心残差引导 + 最小间距（用已算好的稠密运动系数，零额外计算）
++                                with torch.no_grad():
++                                    _mg = os.environ.get("OMNIX_TRAJ_ANCHOR_MINGAP", "")
++                                    _mg = int(_mg) if str(_mg).strip() != "" else None
++                                    _v0 = ms_deform_motion_field_list[0]
++                                    _mot0 = _v0[..., : t * 9].reshape(*_v0.shape[:-1], t, 9)
++                                    _sl = _greedy_anchor_sel(_mot0, t, _M, min_gap=_mg)
++                                    if not globals().get("_GREEDY_PRINTED"):
++                                        globals()["_GREEDY_PRINTED"] = True
++                                        print(f"[traj-anchor] greedy sel={_sl} (t={t}, M={_M})", flush=True)
++                                _sel = torch.tensor(_sl, device=_dev, dtype=torch.long)
++                            else:
++                                _sel = torch.linspace(0, t - 1, _M).round().long().to(_dev)
++                            # r17eo: MSDA 对通道对角 -> (约简 R, 重建 W) 与 P=R^T W^T 精确等价
++                            _wmode = os.environ.get("OMNIX_COEF_W_MODE", "linear")
++                            _Rnp = _Wnp = None
++                            if _wmode in ("dft", "dct"):
++                                import numpy as _np2
++                                if _wmode == "dft":
++                                    _Kb = max(1, (_M - 1) // 2)
++                                    _tn = _np2.arange(t, dtype=_np2.float64)
++                                    _cols = [_np2.ones(t)]
++                                    for _kb in range(1, _Kb + 1):
++                                        _cols.append(_np2.cos(2 * _np2.pi * _kb * _tn / t))
++                                        _cols.append(_np2.sin(2 * _np2.pi * _kb * _tn / t))
++                                    _G = _np2.stack(_cols, 1)
++                                    _sl0 = _np2.round(_np2.linspace(0, t - 1, _M)).astype(int)
++                                    _S = _np2.zeros((_M, t)); _S[_np2.arange(_M), _sl0] = 1.0
++                                    _Rnp = _np2.linalg.pinv(_S @ _G) @ _S
++                                    _Wnp = _G
++                                else:
++                                    _kk = _np2.arange(_M, dtype=_np2.float64)[:, None]
++                                    _nn = _np2.arange(t, dtype=_np2.float64)[None, :]
++                                    _Rd = _np2.cos(_np2.pi / t * (_nn + 0.5) * _kk) * _np2.sqrt(2.0 / t)
++                                    _Rd[0] *= _np2.sqrt(0.5)
++                                    _Rnp = _Rd; _Wnp = _Rd.T
++                                _nb = _Rnp.shape[0]
++                                if _nb < _M:
++                                    _Rnp = _np2.vstack([_Rnp, _np2.zeros((_M - _nb, t))])
++                                    _Wnp = _np2.hstack([_Wnp, _np2.zeros((t, _M - _nb))])
++                            _Rt = None if _Rnp is None else torch.as_tensor(
++                                _Rnp, device=_dev, dtype=torch.float32)
++                            # r17fh: Pilot-Residual Adaptive Linear Temporal Allocation
++                            # 等预算的"后验残差驱动"非均匀锚点分配（Adaptive Mesh Refinement 思路）：
++                            #   1) 先均匀取 Kp 个 Pilot 锚点, 跑一次昂贵求值, 由响应曲率估计各区间误差;
++                            #   2) 把**剩余预算** M-Kp 只加到曲率最大的区间;
++                            #   3) 重建保持**局部线性**(banded, 条件数安全, 见 r17eq L3).
++                            # Pilot 的求值**计入** M 通道预算(其通道被复用, 不重复计算).
++                            _y = None
++                            _kp = int(os.environ.get("OMNIX_TRAJ_ADAPT_PILOT", "6") or 0)
++                            _use_ad2 = int(os.environ.get("OMNIX_TRAJ_ADAPT2", "0") or 0) == 1
++                            if _use_ad2 and 2 <= _kp < _M and _Rt is None:
++                                with torch.no_grad():
++                                    _sel_p = torch.linspace(0, t - 1, _kp).round().long().to(_dev)
++                                    _vp = []
++                                    for _v in ms_deform_motion_field_list:
++                                        _mot = _v[..., : t * 9].reshape(*_v.shape[:-1], t, 9)
++                                        _dyn = _v[..., t * 9: t * 9 + 1]
++                                        _vp.append(torch.cat(
++                                            [_mot.index_select(-2, _sel_p).flatten(-2), _dyn], dim=-1))
++                                    _yp = self.msdeform_attention_weighted_cuda(
++                                        _vp, sampling_offsets, ms_deform_sampling_weights, num_time=_kp)
++                                    _ymp = _yp[..., : _kp * 9].reshape(*_yp.shape[:-1], _kp, 9)
++                                    _ydp = _yp[..., _kp * 9:]
++                                    # 曲率代理: 沿 Pilot 轴的二阶差分（只抽样空间以省时）
++                                    _sm = _ymp[..., ::128, ::128, :, :].float().abs()
++                                    if _kp >= 3:
++                                        # 沿 Pilot 轴(倒数第 2 维)的二阶差分, 其余维全部平均 => [Kp-2]
++                                        _d2t = (_sm[..., 2:, :] - 2.0 * _sm[..., 1:-1, :]
++                                                + _sm[..., :-2, :]).abs()
++                                        _d2 = _d2t.reshape(-1, _d2t.shape[-2]).mean(0)
++                                        _curv = torch.zeros(_kp - 1, device=_dev)
++                                        _curv[:-1] += _d2
++                                        _curv[1:] += _d2
++                                    else:
++                                        _curv = torch.ones(_kp - 1, device=_dev)
++                                    _curv = _curv + _curv.mean() * 1e-3
++                                    # r17fj: 消融对照 —— 强制均匀曲率 => "Pilot+均匀补点" (与残差无关)
++                                    if int(os.environ.get("OMNIX_TRAJ_ADAPT_FORCE_UNIFORM", "0") or 0) == 1:
++                                        _curv = torch.ones_like(_curv)
++                                    _E = _M - _kp
++                                    _share = _curv / _curv.sum() * float(_E)
++                                    _na = _share.floor().long()
++                                    for _ in range(int(_E - int(_na.sum()))):
++                                        _na[int(torch.argmax(_share - _na.float()))] += 1
++                                    _extra = []
++                                    _sp = _sel_p.tolist()
++                                    for _i in range(_kp - 1):
++                                        _n = int(_na[_i])
++                                        if _n <= 0:
++                                            continue
++                                        _g = torch.linspace(_sp[_i], _sp[_i + 1], _n + 2,
++                                                            device=_dev).round().long()
++                                        for _x in _g[1:-1].tolist():
++                                            if _sp[_i] < _x < _sp[_i + 1] and _x not in _extra:
++                                                _extra.append(_x)
++                                    if _extra:
++                                        _sel_e = torch.tensor(sorted(_extra), device=_dev)
++                                        _ve = []
++                                        for _v in ms_deform_motion_field_list:
++                                            _mot = _v[..., : t * 9].reshape(*_v.shape[:-1], t, 9)
++                                            _dyn = _v[..., t * 9: t * 9 + 1]
++                                            _ve.append(torch.cat(
++                                                [_mot.index_select(-2, _sel_e).flatten(-2), _dyn], dim=-1))
++                                        _ye = self.msdeform_attention_weighted_cuda(
++                                            _ve, sampling_offsets, ms_deform_sampling_weights,
++                                            num_time=max(1, _M - _kp))
++                                        _yme = _ye[..., : (_M - _kp) * 9].reshape(
++                                            *_ye.shape[:-1], _M - _kp, 9)
++                                        _ymc = torch.cat([_ymp, _yme], dim=-2)
++                                        _order = torch.argsort(torch.cat([_sel_p, _sel_e]))
++                                        _ym = _ymc.index_select(-2, _order)
++                                        _y = torch.cat([_ym.flatten(-2), _ydp], dim=-1)
++                                        _sel = torch.cat([_sel_p, _sel_e])[_order].long()
++                                        if not globals().get("_AD2_PRINTED"):
++                                            globals()["_AD2_PRINTED"] = True
++                                            print("[traj-ad2] Kp=%d 追加=%d 总锚点=%d sel=%s feas=%.3f"
++                                                  % (_kp, int(_sel_e.numel()), int(_sel.numel()),
++                                                     _sel.tolist(), float(_curv.max() / _curv.mean())),
++                                                  flush=True)
++                                    if _y is None:
++                                        _y = _yp
++                                        _sel = _sel_p
++                                        if not globals().get("_AD2_FALLBK"):
++                                            globals()["_AD2_FALLBK"] = True
++                                            print("[traj-ad2] 无法分配(仅 %d 锚点), 退回 Pilot 集" % _kp,
++                                                  flush=True)
++                            elif _use_ad2 and not globals().get("_AD2_NOTE"):
++                                globals()["_AD2_NOTE"] = True
++                                print("[traj-ad2] SKIP: 需 _M>Kp>=2 且 W_MODE 非变换域", flush=True)
++                            if _y is None:
++                                _vals = []
++                                for _v in ms_deform_motion_field_list:
++                                    _mot = _v[..., : t * 9].reshape(*_v.shape[:-1], t, 9)
++                                    _dyn = _v[..., t * 9: t * 9 + 1]
++                                    if _Rt is None:
++                                        _co = _mot.index_select(-2, _sel).flatten(-2)
++                                    else:
++                                        _co = torch.einsum("mt,...td->...md",
++                                                           _Rt.to(_mot.dtype), _mot).flatten(-2)
++                                    _vals.append(torch.cat([_co, _dyn], dim=-1))
++                                _y = self.msdeform_attention_weighted_cuda(
++                                    _vals, sampling_offsets, ms_deform_sampling_weights, num_time=_M)
++                            _ym = _y[..., : _M * 9].reshape(*_y.shape[:-1], _M, 9)
++                            _yd = _y[..., _M * 9:]
++                            _W = torch.zeros(t, _M, device=_dev, dtype=_ym.dtype)
++                            _sl = _sel.tolist()
++                            for _ti in range(t):
++                                if _ti in _sl:
++                                    _W[_ti, _sl.index(_ti)] = 1.0
++                                elif _ti < _sl[0] or _ti > _sl[-1]:
++                                    _W[_ti, _sl.index(_sl[0] if _ti < _sl[0] else _sl[-1])] = 1.0
++                                else:
++                                    _a = max(k for k in _sl if k < _ti)
++                                    _b = min(k for k in _sl if k > _ti)
++                                    _al = (_ti - _a) / float(_b - _a)
++                                    _W[_ti, _sl.index(_a)] = 1.0 - _al
++                                    _W[_ti, _sl.index(_b)] = _al
++                            if os.environ.get("OMNIX_COEF_W_MODE", "linear") == "cubic" and _M >= 4:
++                                # Catmull-Rom 三次卷积重建：比线性插值频响更平坦（高频衰减更小）
++                                _u = (torch.arange(t, device=_dev).float() * (_M - 1) / float(max(t - 1, 1)))
++                                _i0 = _u.floor().long().clamp(0, _M - 1)
++                                _f = (_u - _i0.float())
++                                _f2 = _f * _f; _f3 = _f2 * _f
++                                _ws = (0.5 * (-_f + 2.0 * _f2 - _f3),
++                                       0.5 * (2.0 - 5.0 * _f2 + 3.0 * _f3),
++                                       0.5 * (_f + 4.0 * _f2 - 3.0 * _f3),
++                                       0.5 * (-_f2 + _f3))
++                                _Wz = torch.zeros(t, _M, device=_dev, dtype=_W.dtype)
++                                for _d, _w in zip((-1, 0, 1, 2), _ws):
++                                    _idx = (_i0 + _d).clamp(0, _M - 1)
++                                    _Wz.scatter_add_(1, _idx.unsqueeze(1), _w.unsqueeze(1))
++                                _W = _Wz
++                            _sm = int(os.environ.get("OMNIX_COEF_W_SMOOTH", "0") or 0)
++                            if _sm > 0:
++                                # 在线性重建基础上再沿时间做 [1,2,1]/4 平滑（更强的低通）
++                                for _it in range(_sm):
++                                    _up = torch.cat([_W[:1], _W[:-1]], 0)
++                                    _dn = torch.cat([_W[1:], _W[-1:]], 0)
++                                    _W = (_up + 2.0 * _W + _dn) / 4.0
++                            if _Wnp is not None:
++                                _W = torch.as_tensor(_Wnp, device=_dev, dtype=_ym.dtype)
++                            # r17hj: OMNIX_TRAJ_SPACE=xyz —— 只在 M 个锚点处解码, 再在 XYZ 空间线性插值
++                            if os.environ.get("OMNIX_TRAJ_SPACE", "motion").lower() == "xyz":
++                                _ccx = max(1, min(8, _y.shape[1]))
++                                _xyz_out = _y.new_empty(tuple(_y.shape[:-1]) + (t, 3))
++                                _tref = None
++                                if self.use_time_info and time_info is not None:
++                                    _tr0 = time_info
++                                    if _tr0.dim() > 2:
++                                        _tr0 = _tr0.reshape(_tr0.shape[0], -1)[:, :im]
++                                    _tref = (_tr0.float() * (_M - 1) / max(t - 1, 1)).round().long()
++                                _bi = torch.arange(_y.shape[0], device=_dev)[:, None]
++                                _iiall = torch.arange(_y.shape[1], device=_dev)[None, :]
++                                for _i0 in range(0, _y.shape[1], _ccx):
++                                    _i1 = min(_i0 + _ccx, _y.shape[1])
++                                    _yc = _y[:, _i0:_i1]
++                                    _ymc = _yc[..., : _M * 9].reshape(*_yc.shape[:-1], _M, 9)
++                                    if not globals().get("_XYZ_SHP1"):
++                                        globals()["_XYZ_SHP1"] = True
++                                        print("[xyz-s1] y=%s yc=%s ymc=%s i0..i1=%d..%d" % (
++                                            tuple(_y.shape), tuple(_yc.shape), tuple(_ymc.shape), _i0, _i1), flush=True)
++                                    _c6 = _ymc[..., :6]
++                                    _trm = _ymc[..., 6:9]
++                                    _rm = self.cont_6d_to_rmat(_c6)          # [.,M,3,3]
++                                    if not globals().get("_XYZ_SHP2"):
++                                        globals()["_XYZ_SHP2"] = True
++                                        print("[xyz-s2] c6=%s trm=%s rm=%s tref=%s pts3d=%s tinfo=%s" % (
++                                            tuple(_c6.shape), tuple(_trm.shape), tuple(_rm.shape),
++                                            None if _tref is None else tuple(_tref.shape),
++                                            tuple(pts3d.shape),
++                                            None if time_info is None else tuple(time_info.shape)), flush=True)
++                                    if _tref is not None:
++                                        _ii = _iiall[:, _i0:_i1]
++                                        _tc = _tref[:, _i0:_i1] if _tref.dim() == 2 else _tref
++                                        # rm 的维序是 (b, ic, h, w, M, 3, 3) —— M 在第 5 维,
++                                        # 不能用 _rm[_bi,_ii,_tc]（那会索引到 h）。用 gather 在 M 轴取值。
++                                        _bb, _cc2, _hh, _ww = _rm.shape[0], _rm.shape[1], _rm.shape[2], _rm.shape[3]
++                                        _idx9 = _tc[:, :, None, None, None, None].expand(_bb, _cc2, _hh, _ww, 1, 9)
++                                        _rr = torch.gather(_rm.reshape(_bb, _cc2, _hh, _ww, _M, 9),
++                                                           4, _idx9).reshape(_bb, _cc2, _hh, _ww, 3, 3)
++                                        _idx3 = _tc[:, :, None, None, None, None].expand(_bb, _cc2, _hh, _ww, 1, 3)
++                                        _tt = torch.gather(_trm, 4, _idx3).squeeze(4)
++                                        if not globals().get("_XYZ_SHP3"):
++                                            globals()["_XYZ_SHP3"] = True
++                                            print("[xyz-s3] ii=%s tc=%s rr=%s tt=%s" % (
++                                                tuple(_ii.shape), tuple(_tc.shape), tuple(_rr.shape), tuple(_tt.shape)), flush=True)
++                                        _rm = torch.matmul(_rm, _rr.transpose(-2, -1).unsqueeze(-3))
++                                        _trm = _trm - _tt.unsqueeze(-2)
++                                    _p = pts3d[:, _i0:_i1].unsqueeze(-2)      # [.,1,3]
++                                    _pe = _p.expand(*_p.shape[:-2], _M, 3)
++                                    if not globals().get("_XYZ_SHP4"):
++                                        globals()["_XYZ_SHP4"] = True
++                                        print("[xyz-s4] p=%s pe=%s W=%s" % (tuple(_p.shape), tuple(_pe.shape), tuple(_W.shape)), flush=True)
++                                    _xyzM = torch.einsum("...mij,...mj->...mi", _rm, _pe) + _trm
++                                    _xyzt = torch.einsum("tm,...mc->...tc", _W, _xyzM)
++                                    if not globals().get("_XYZ_SHP5"):
++                                        globals()["_XYZ_SHP5"] = True
++                                        print("[xyz-s5] xyzM=%s xyzt=%s out=%s" % (
++                                            tuple(_xyzM.shape), tuple(_xyzt.shape), tuple(_xyz_out.shape)), flush=True)
++                                    _xyz_out[:, _i0:_i1] = _xyzt
++                                globals()["_TRAJ_XYZ_T"] = _xyz_out
++                                if not globals().get("_XYZ_PRINTED"):
++                                    globals()["_XYZ_PRINTED"] = True
++                                    print("[traj-space] xyz: 锚点解码 M=%d -> XYZ 插值回 t=%d (tref=%s)"
++                                          % (_M, t, "None" if _tref is None else int(_tref[0, 0])), flush=True)
++                            _cc = int(os.environ.get("OMNIX_TRAJ_COEF_CHUNK", "0") or 0)
++                            if 0 < _cc < _y.shape[1]:
++                                # 按源帧(im)分块重建：避免 _yt 与 cat 结果同时物化两份全尺寸张量
++                                _oshape = tuple(_y.shape[:-1]) + (t * 9 + 1,)
++                                _outv = _y.new_empty(_oshape)
++                                for _i0 in range(0, _y.shape[1], _cc):
++                                    _i1 = min(_i0 + _cc, _y.shape[1])
++                                    _yc = _y[:, _i0:_i1]
++                                    _ymc = _yc[..., : _M * 9].reshape(*_yc.shape[:-1], _M, 9)
++                                    _ydc = _yc[..., _M * 9:]
++                                    _outv[:, _i0:_i1, ..., : t * 9] = torch.einsum(
++                                        "tm,...md->...td", _W, _ymc).flatten(-2)
++                                    _outv[:, _i0:_i1, ..., t * 9:] = _ydc
++                                ms_deform_weighted_values = _outv
++                                del _outv
++                            else:
++                                _yt = torch.einsum("tm,...md->...td", _W, _ym)
++                                ms_deform_weighted_values = torch.cat(
++                                    [_yt.flatten(-2), _yd], dim=-1)
++                            if not globals().get("_COEF_PRINTED"):
++                                globals()["_COEF_PRINTED"] = True
++                                print(f"[traj-coef] 通道 {t*9+1} -> {_M*9+1} (M={_M}/{t}, W={_wmode})", flush=True)
++                        else:
++                            ms_deform_weighted_values = self.msdeform_attention_weighted_cuda(
++                                ms_deform_motion_field_list, 
++                                sampling_offsets, 
++                                ms_deform_sampling_weights,
++                                num_time=t
++                            )
++
++            if _DZ_BUF.get("add") is not None:
++                _add = _DZ_BUF["add"]
++                ms_deform_weighted_values = ms_deform_weighted_values + _add.to(ms_deform_weighted_values.dtype)
++            if fixed_offset_weighted_values is not None and ms_deform_weighted_values is not None:
++                weighted_values = fixed_offset_weighted_values + ms_deform_weighted_values
++            elif fixed_offset_weighted_values is not None:
++                weighted_values = fixed_offset_weighted_values
++            elif ms_deform_weighted_values is not None:
++                weighted_values = ms_deform_weighted_values
+             else:
+-                ms_deform_weighted_values = self.msdeform_attention_weighted_cuda(
+-                    ms_deform_motion_field_list, 
+-                    sampling_offsets, 
+-                    ms_deform_sampling_weights,
+-                    num_time=t
+-                )
++                raise ValueError("fixed_offset_weighted_values and ms_deform_weighted_values cannot be both None")
+ 
+-        if fixed_offset_weighted_values is not None and ms_deform_weighted_values is not None:
+-            weighted_values = fixed_offset_weighted_values + ms_deform_weighted_values
+-        elif fixed_offset_weighted_values is not None:
+-            weighted_values = fixed_offset_weighted_values
+-        elif ms_deform_weighted_values is not None:
+-            weighted_values = ms_deform_weighted_values
+-        else:
+-            raise ValueError("fixed_offset_weighted_values and ms_deform_weighted_values cannot be both None")
++
++            # --- r121: query-only 稀疏化(单一插入点) ---------------------------
++            # 本模块逐像素独立; 采样算子已在**全分辨率**上完成(值域必须全长),
++            # 但从这里往下的 motion_proj / transform_pts3d / 动静态混合都是
++            # 逐像素运算, 只需在 query 像素上做。收拢点只有这一处, 因此不会出现
++            # "半应用稀疏化"导致的静默错误(见 r116)。
++            # --- r153: 动态掩码稀疏化(保持**稠密契约**) --------------------------
++            # w_dynamic_st=True 时 w_dynamic 是硬 0/1: score<=0.3 的像素输出**精确等于**
++            # 静态轨迹 pts3d。实测 score>0.3 的像素仅 3~11%, 因此对其余像素跳过
++            # transform_pts3d 是精确等价的, 且不像 query-only 那样把其它像素清零。
++            _dynm = (os.environ.get("OMNIX_TRAJ_DYN_MASK", "0") == "1")
++            _dynidx = None
++            if _dynm:
++                # 硬守卫: 动态分数覆盖过低 => 疑似相机运动主导(如车载), 自动禁用
++                with torch.no_grad():
++                    _sc0 = weighted_values[..., -1]
++                    _mfrac = float((_sc0 > 0.3).float().mean())
++                _th_min = float(os.environ.get("OMNIX_TRAJ_DYN_MIN_COVER", "0.01"))
++                if _mfrac < _th_min:
++                    print(f"[traj-dyn] 覆盖={100*_mfrac:.2f}% < {100*_th_min:.1f}% => 自动禁用", flush=True)
++                    _dynm = False
++                else:
++                    # r168: 掩码取**超集** —— 阈值下移 delta, 保证"混合时判为动态"的像素
++                    # 一定被纳入计算(消除 score 落在 0.3 边界带导致的归属翻转尾部)。
++                    _dl = float(os.environ.get("OMNIX_TRAJ_DYN_DELTA", "0.02"))
++                    _mm = (_sc0 > (0.3 - _dl)).any(dim=1)[0]               # [h,w] 对源帧取并集
++                    _dump = os.environ.get("OMNIX_TRAJ_DIAG_DUMP", "0") == "1"
++                    try:
++                        if not _dump:
++                            raise RuntimeError("diag dump disabled")
++                        _DYN_DIAG["mask"] = _mm.detach().cpu().clone()      # 真实掩码(供等价性检验)
++                        _DYN_DIAG["score"] = _sc0.detach().cpu().clone()    # 掩码用的分数
++                        _DYN_DIAG["pts3d_full"] = pts3d.detach().cpu().clone()   # gather 前的全网格 pts3d
++                    except Exception:
++                        pass
++                    _dynidx = _mm.reshape(-1).nonzero(as_tuple=True)[0]
++                    _FAST_DIAG_DYN = float(_mm.float().mean().item())
++                    print(f"[traj-dyn] 覆盖={100*_mfrac:.2f}% delta={_dl:g}  动态像素 "
++                          f"{int(_dynidx.numel())}/{_mm.numel()} ({100*_FAST_DIAG_DYN:.2f}%)", flush=True)
++            _qonly = (os.environ.get("OMNIX_TRAJ_QUERY_ONLY", "0") == "1") or _dynm
++            if _dynm:
++                _qidx = _dynidx                       # 动态掩码优先(保持稠密契约)
++            elif _qonly:
++                _qidx = _QBUF.get("idx")
++            else:
++                _qidx = None
++            if _qonly and _qidx is not None and _SPARSE_DONE.get("v"):
++                # 采样阶段已完成稀疏化：weighted_values 已是 [b,im,1,N,C]；pts3d 仍需按同样像素 gather
++                _H0, _W0 = h, w
++                _qidx2 = _qidx.to(pts3d.device).to(torch.long)
++                _Nq = int(_qidx2.numel())
++                _rest = pts3d.shape[4:]
++                pts3d = pts3d.reshape(pts3d.shape[0], pts3d.shape[1], _H0 * _W0, *_rest
++                                      ).index_select(2, _qidx2
++                                      ).reshape(pts3d.shape[0], pts3d.shape[1], 1, _Nq, *_rest)
++                _wv = weighted_values
++                weighted_values = _wv.reshape(_wv.shape[0], _wv.shape[1], 1, _Nq, *_wv.shape[4:])
++                h, w = 1, _Nq
++            elif _qonly and _qidx is not None:
++                _H0, _W0 = h, w
++                _qidx = _qidx.to(weighted_values.device)
++                _Nq = int(_qidx.numel())
++
++                def _sp(t):
++                    rest = t.shape[4:]
++                    flat = t.reshape(t.shape[0], t.shape[1], _H0 * _W0, *rest)
++                    return flat.index_select(2, _qidx).reshape(t.shape[0], t.shape[1], 1, _Nq, *rest)
++                _pts3d_full = pts3d
++                weighted_values = _sp(weighted_values)
++                pts3d = _sp(pts3d)
++                h, w = 1, _Nq
++            else:
++                _H0 = None
++
++            # ---- 研究用替换点: 用 28 维响应系数 beta 重建消费输入 ----
++            # y = a·V_s = β·Bᵀ, rank(V_s) <= 3*9+1 = 28 (A1-M3 下)。外部脚本可设置
++            # OMNIX_BETA_BUF["beta"] ([b,im,h,w,28]) 与 ["B"] ([28,dim]) 来替换 y。
++            try:
++                from models.components import beta_buf as _bb
++                if _bb.BUF.get("beta") is not None:
++                    _b = _bb.BUF["beta"].to(weighted_values.device, weighted_values.dtype)
++                    _Bm = _bb.BUF["B"].to(weighted_values.device, weighted_values.dtype)
++                    weighted_values = _b @ _Bm
++            except Exception:
++                pass
+ 
+ 
+         weighted_motions = weighted_values[..., :-1]
+         weighted_dynamic_score = weighted_values[..., -1]
++        if _coeff:
++            _M = _COEFF_M[0] if _COEFF_M[0] > 0 else int(motion_field_anchor_list[0].shape[2])
++            print("[coeff2] h=%d w=%d weighted_motions=%s _M=%d t=%d"
++                  % (h, w, tuple(weighted_motions.shape), _M, t), flush=True)
++            # 先在查询点上把 m 个系数展开成 t 个目标时刻（einsum 很小），再做旋转解码
++            _wm = rearrange(weighted_motions, "b im h w (m d) -> b im h w m d", m=_M)
++            _wm = torch.einsum("b i h w m d, t m -> b i h w t d", _wm,
++                               target_W.to(_wm.device, _wm.dtype))
++            weighted_motions = rearrange(_wm, "b im h w t d -> b im h w (t d)")
++            del _wm
+ 
+         if self.motion_dim != 9 and self.motion_dim != 3:
+             weighted_motions = rearrange(weighted_motions, "b im h w (t d) -> b im t h w d", t=t)
+@@ -173,13 +826,67 @@
+         else:
+             pts3d_transform = rearrange(weighted_motions, "b im h w (t d) -> b im t h w d", t=t)
+         pts3d_dynamic_score = weighted_dynamic_score
++        # r312: 可选冻结门控 —— 首次前向记录基线分数, 后续注入实验复用同一分数
++        if os.environ.get("OMNIX_TRAJ_FREEZE_GATE", "0") == "1":
++            if _GATE_FREEZE.get("v") is None:
++                _GATE_FREEZE["v"] = pts3d_dynamic_score.detach().clone()
++            pts3d_dynamic_score = _GATE_FREEZE["v"]
+       
+         # TODO: only dynamic point need transform?  
+-        pts3d_trajectory = self.transform_pts3d(pts3d, pts3d_transform, time_info=time_info if self.use_time_info else None)
++        if os.environ.get("OMNIX_TRAJ_DIAG", "0") == "1":
++            with torch.no_grad():
++                _mp = pts3d_transform
++                _six = _mp[..., :6]; _tr = _mp[..., 6:9]
++                print(f"[tdiag] pts3d max={pts3d.abs().max().item():.6g}", flush=True)
++                print(f"[tdiag] motion_pred max={_mp.abs().max().item():.6g}  "
++                      f"6d max={_six.abs().max().item():.6g}  trans max={_tr.abs().max().item():.6g}", flush=True)
++                print(f"[tdiag] ||x1|| 中位={_six[..., :3].norm(dim=-1).median().item():.6g}  "
++                      f"||y1|| 中位={_six[..., 3:].norm(dim=-1).median().item():.6g}  "
++                      f"||trans|| 中位={_tr.norm(dim=-1).median().item():.6g}", flush=True)
++        _xyzc = globals().get("_TRAJ_XYZ_T")
++        _use_xyz = (_xyzc is not None and os.environ.get("OMNIX_TRAJ_SPACE", "motion").lower() == "xyz"
++                and _xyzc.shape[0] == b and _xyzc.shape[1] == im and _xyzc.shape[4] == t
++                and _xyzc.shape[2] == pts3d.shape[2] and _xyzc.shape[3] == pts3d.shape[3])
++        _CNT = globals().setdefault("_XYZ_CALLS", [0])
++        _CNT[0] += 1
++        if _CNT[0] <= 6:
++            print("[xyz-branch] call#%d space=%s cache=%s pts3d=%s t=%d use=%s" % (
++                _CNT[0], os.environ.get("OMNIX_TRAJ_SPACE", "motion"),
++                None if _xyzc is None else tuple(_xyzc.shape), tuple(pts3d.shape), t, _use_xyz), flush=True)
++        if _use_xyz:
++            pts3d_trajectory = _xyzc.permute(0, 1, 4, 2, 3, 5).contiguous()
++        else:
++            pts3d_trajectory = self.transform_pts3d(pts3d, pts3d_transform, time_info=time_info if self.use_time_info else None)
++        if os.environ.get("OMNIX_TRAJ_SHAPE_DIAG", "0") == "1":
++            print("[tshape] qonly=%s _qidx=%s SPARSE_DONE=%s" % (
++                _qonly, "None" if _qidx is None else int(_qidx.numel()),
++                _SPARSE_DONE.get("v")), flush=True)
++            print("[tshape] pts3d=%s weighted_values=%s traj=%s h=%s w=%s" % (
++                tuple(pts3d.shape), tuple(weighted_values.shape),
++                tuple(pts3d_trajectory.shape), h, w), flush=True)
++        if os.environ.get("OMNIX_TRAJ_DIAG", "0") == "1":
++            with torch.no_grad():
++                _d = (pts3d_trajectory - pts3d_trajectory[:, :, :1]).norm(dim=-1)
++                print(f"[tdiag] traj 位移 max={_d.max().item():.6g}  中位={_d.median().item():.6g}", flush=True)
+ 
+         pts3d_static_traj = pts3d.unsqueeze(2).expand_as(pts3d_trajectory)
+         if self.use_w_dynamic:
++            if os.environ.get("OMNIX_TRAJ_DIAG_DUMP", "0") == "1":
++                try:
++                    _DYN_DIAG["blend_score"] = pts3d_dynamic_score.detach().cpu().clone()
++                except Exception:
++                    pass
+             w_dynamic = pts3d_dynamic_score.unsqueeze(2).unsqueeze(-1)
++            if os.environ.get("OMNIX_TRAJ_DIAG_DUMP", "0") == "1":
++                try:
++                    _DYN_DIAG["w_actual"] = w_dynamic.detach().to(torch.float32).cpu().clone()
++                    # 只在指定像素上存 D(动态轨迹) 与 X(参考点), 避免显存爆炸
++                    _py = int(os.environ.get("OMNIX_TRAJ_DIAG_PY", "72"))
++                    _px = int(os.environ.get("OMNIX_TRAJ_DIAG_PX", "349"))
++                    _DYN_DIAG["D_px"] = pts3d_trajectory[:, :, :, _py, _px].detach().float().cpu().clone()
++                    _DYN_DIAG["X_px"] = pts3d_static_traj[:, :, :, _py, _px].detach().float().cpu().clone()
++                except Exception as _e:
++                    _DYN_DIAG["err"] = str(_e)
+             # tmp_debug
+             threshold = 0.5 if self.training else 0.3
+             if self.w_dynamic_st:
+@@ -190,16 +897,274 @@
+                 w_dynamic * pts3d_trajectory +
+                 (1 - w_dynamic) * pts3d_static_traj
+             )
++            _dq3 = os.environ.get("OMNIX_TRAJ_DUMPQ", "")
++            if _dq3 and pts3d_trajectory.shape[3] * pts3d_trajectory.shape[4] <= 8192:
++                try:
++                    _st3 = globals().setdefault("_DQ_ST3", {"n": 0})
++                    _c3 = _st3["n"]; _st3["n"] += 1
++                    _n3 = __import__("numpy")
++                    _n3.savez_compressed("%s_blend%04d.npz" % (_dq3, _c3),
++                                         w=w_dynamic.detach().float().cpu().numpy(),
++                                         traj=pts3d_trajectory.detach().float().cpu().numpy(),
++                                         static=pts3d_static_traj.detach().float().cpu().numpy())
++                except Exception as _e:
++                    print("[dumpblend] ERR", _e, flush=True)
++            if os.environ.get("OMNIX_TRAJ_DIAG_DUMP", "0") == "1":
++                try:
++                    _DYN_DIAG["w_final"] = w_dynamic.detach().float().cpu().clone()
++                    # 未掩码路径下这里就是最终稠密结果(掩码路径下是 gather 形状, 用 P_internal)
++                    if os.environ.get("OMNIX_TRAJ_DYN_MASK", "0") != "1":
++                        _DYN_DIAG["P_blend"] = pts3d_trajectory.detach().float().cpu().clone()
++                except Exception:
++                    pass
+                 
++        if _H0 is not None and (_SPARSE_DONE.get("v") or os.environ.get("OMNIX_TRAJ_SPARSE_OUT", "0") in ("1", "2")):
++            # r211: 训练专用 —— 跳过"散射回稠密网格"(4.3 GB), 直接返回稀疏 [b,im,t,1,Nq,3]
++            pass
++        elif _H0 is not None:
++            # r154: 动态掩码模式下, 未选中的像素必须写成**静态轨迹**(而非 0),
++            # 否则稠密输出在那些位置变成 0(这正是 r153 里 boxes 掉 21.5% 的原因)。
++            _dynm_fill = (os.environ.get("OMNIX_TRAJ_DYN_MASK", "0") == "1")
++            if _dynm_fill:
++                # _pts3d_full: [b, im, 1, H0, W0, 3] -> [b,im,t,H0*W0,3]
++                _static_full = _pts3d_full.expand(
++                    b, im, t, *_pts3d_full.shape[-3:]).reshape(
++                    b, im, t, _H0 * _W0, _pts3d_full.shape[-1])
++                _dt = torch.zeros(b, im, t, _H0 * _W0, pts3d_trajectory.shape[-1],
++                                  device=pts3d_trajectory.device, dtype=pts3d_trajectory.dtype)
++                _dt.copy_(_static_full)
++            else:
++                _dt = torch.zeros(b, im, t, _H0 * _W0, pts3d_trajectory.shape[-1],
++                                  device=pts3d_trajectory.device, dtype=pts3d_trajectory.dtype)
++            _dt.index_copy_(3, _qidx, pts3d_trajectory.reshape(b, im, t, _Nq, pts3d_trajectory.shape[-1]))
++            pts3d_trajectory = _dt.reshape(b, im, t, _H0, _W0, pts3d_trajectory.shape[-1])
++            if os.environ.get("OMNIX_TRAJ_DIAG_DUMP", "0") == "1":
++                try:
++                    _DYN_DIAG["P_internal"] = pts3d_trajectory.detach().float().cpu().clone()
++                except Exception:
++                    pass
++            if pts3d_dynamic_score.dim() == 4:
++                _dd = torch.zeros(b, im, _H0 * _W0, device=pts3d_dynamic_score.device,
++                                  dtype=pts3d_dynamic_score.dtype)
++                _dd.index_copy_(2, _qidx, pts3d_dynamic_score.reshape(b, im, _Nq))
++                pts3d_dynamic_score = _dd.reshape(b, im, _H0, _W0)
++            else:
++                _c = pts3d_dynamic_score.shape[-1]
++                _dd = torch.zeros(b, im, _H0 * _W0, _c, device=pts3d_dynamic_score.device,
++                                  dtype=pts3d_dynamic_score.dtype)
++                _dd.index_copy_(2, _qidx, pts3d_dynamic_score.reshape(b, im, _Nq, _c))
++                pts3d_dynamic_score = _dd.reshape(b, im, _H0, _W0, _c)
++
++        # --- r138: 时间轴 unsharp masking(训练自由) -------------------------
++        # r131/r132 诊断: 时间插值压缩轨迹幅度(切角) => 尺度不变指标暴露形状误差。
++        # 这里对输出轨迹沿时间轴做"锐化": p' = p + alpha * (p - moving_average_t(p))
++        _us = float(os.environ.get("OMNIX_TRAJ_UNSHARP", "0") or 0)
++        if _us != 0.0:
++            _k = int(os.environ.get("OMNIX_TRAJ_UNSHARP_K", "3") or 3)
++            _k = max(1, _k)
++            # [b,im,t,h,w,3] -> 沿 t 做滑动平均(边界复制)
++            _tt = pts3d_trajectory
++            _pad = _k // 2
++            _x = _tt.permute(0, 1, 5, 3, 4, 2)              # b,im,3,h,w,t
++            _xpad = torch.cat([_x[..., :1].expand(*_x.shape[:-1], _pad),
++                               _x,
++                               _x[..., -1:].expand(*_x.shape[:-1], _pad)], dim=-1)
++            _ker = torch.ones(1, 1, 1, 1, 1, 2 * _pad + 1, device=_x.device, dtype=_x.dtype) / (2 * _pad + 1)
++            _smooth = torch.nn.functional.conv3d(
++                _xpad.reshape(-1, 1, *_xpad.shape[3:]), _ker.reshape(1, 1, 1, 1, 1, 2 * _pad + 1)
++            ).reshape(_x.shape) if False else None
++            # 用 unfold-free 实现: 直接累加移位
++            _acc = torch.zeros_like(_x)
++            for _d in range(-_pad, _pad + 1):
++                _acc = _acc + _xpad[..., _pad + _d: _pad + _d + _x.shape[-1]]
++            _smooth = _acc / float(2 * _pad + 1)
++            _sharp = _x + _us * (_x - _smooth)
++            pts3d_trajectory = _sharp.permute(0, 1, 5, 3, 4, 2).contiguous()
++            print(f"[traj-unsharp] alpha={_us} k={2*_pad+1}", flush=True)
++
++        if os.environ.get("OMNIX_TRAJ_FP", "0") == "1":
++            with torch.no_grad():
++                _fp = pts3d_trajectory[..., ::97, ::97, :].float().abs().sum().item()
++                _m = pts3d_trajectory[..., ::97, ::97, :].float().mean().item()
++                print("[traj-fp] sum=%.6g mean=%.6g shape=%s" % (_fp, _m, tuple(pts3d_trajectory.shape)), flush=True)
+         output = {}
+         output["pts3d_trajectory"] = pts3d_trajectory
+         output["pts3d_dynamic_score"] = pts3d_dynamic_score
+         
+         return output
+ 
++    def _decode_mot(self, mot, pts3d, time_info, refR=None, refT=None):
++        """mot:[b,im,K,h,w,9] -> X:[b,im,K,h,w,3]（复制 transform_pts3d 的解码与参考帧归一化）"""
++        b, im, K, h, w, _ = mot.shape
++        cont_6d = mot[..., :6]; trans = mot[..., 6:9]
++        rmat = self.cont_6d_to_rmat(cont_6d)
++        if refR is not None:
++            rmat = torch.matmul(rmat, refR.transpose(-2, -1).unsqueeze(2))
++            trans = trans - refT.unsqueeze(2)
++        elif time_info is not None:
++            bi = torch.arange(b, device=mot.device)[:, None]
++            ii = torch.arange(im, device=mot.device)[None, :]
++            Rr = rmat[bi, ii, time_info]
++            Tr = trans[bi, ii, time_info]
++            rmat = torch.matmul(rmat, Rr.transpose(-2, -1).unsqueeze(2))
++            trans = trans - Tr.unsqueeze(2)
++        pe = pts3d.unsqueeze(2).expand(b, im, K, h, w, 3)
++        return torch.einsum("...ij,...j->...i", rmat, pe) + trans
++
++    def _finish_from_RT(self, Rg, Tg, pts3d, refR, refT):
++        b, im = Rg.shape[0], Rg.shape[1]
++        t, h, w = Rg.shape[2], Rg.shape[3], Rg.shape[4]
++        if refR is not None:
++            Rg = torch.matmul(Rg, refR.transpose(-2, -1).unsqueeze(2))
++            Tg = Tg - refT.unsqueeze(2)
++        pe = pts3d.unsqueeze(2).expand(b, im, t, h, w, 3)
++        return torch.einsum("...ij,...j->...i", Rg, pe) + Tg
++
++    def _op_traj(self, pts3d, motion_pred, time_info, op):
++        """OMNIX_TRAJ_OP: lin(见调用方) | xyz | res"""
++        b, im, t, h, w, c = motion_pred.shape
++        if h * w > 8192:
++            return None          # 只在"已 gather 到查询像素"的那次前向里生效（稠密那次结果会被丢弃）
++        M = int(os.environ.get("OMNIX_TRAJ_COEF_RANK", "0") or 0)
++        if not (0 < M < t):
++            return None
++        dev = motion_pred.device
++        _dt = motion_pred.dtype
++        motion_pred = motion_pred.float()          # r17hx: bf16 GEMM 会触发 CUBLAS 执行失败, 统一用 fp32
++        _amode2 = os.environ.get("OMNIX_TRAJ_ANCHOR_MODE", "uniform").lower()
++        if _amode2 in ("jitter", "bounded", "refine"):
++            with torch.no_grad():
++                _dj2 = int(os.environ.get("OMNIX_TRAJ_ANCHOR_JITTER", "1") or 1)
++                _sl2 = _jitter_anchor_sel(motion_pred[:, :, :, 0].reshape(-1, t, 9), t, M, delta=_dj2)
++            sel = torch.tensor(_sl2, device=dev, dtype=torch.long)
++        elif _amode2 in ("cheb", "minmax", "chebyshev"):
++            with torch.no_grad():
++                _dj2 = int(os.environ.get("OMNIX_TRAJ_ANCHOR_JITTER", "2") or 2)
++                _sl2 = _cheb_anchor_sel(motion_pred[:, :, :, 0].reshape(-1, t, 9), t, M, delta=_dj2)
++            sel = torch.tensor(_sl2, device=dev, dtype=torch.long)
++        elif _amode2 in ("greedy", "resid"):
++            with torch.no_grad():
++                _mg2 = os.environ.get("OMNIX_TRAJ_ANCHOR_MINGAP", "")
++                _mg2 = int(_mg2) if str(_mg2).strip() != "" else None
++                _sl2 = _greedy_anchor_sel(motion_pred[:, :, :, 0].reshape(-1, t, 9), t, M, min_gap=_mg2)
++            sel = torch.tensor(_sl2, device=dev, dtype=torch.long)
++        else:
++            sel = torch.linspace(0, t - 1, M).round().long().to(dev)
++        y = motion_pred.index_select(2, sel)                 # [b,im,M,h,w,9] 锚点运动(精确)
++        _ti = None
++        if self.use_time_info and time_info is not None:
++            _ti = (time_info.float() * (M - 1) / max(t - 1, 1)).round().long().clamp(0, M - 1)
++        W = torch.zeros(t, M, device=dev, dtype=y.dtype)
++        sl = sel.tolist()
++        for tt in range(t):
++            if tt <= sl[0]:
++                W[tt, 0] = 1.0
++            elif tt >= sl[-1]:
++                W[tt, -1] = 1.0
++            else:
++                j = max(0, min(int(torch.searchsorted(sel, torch.tensor(tt, device=dev)).item()) - 1, M - 2))
++                a, bb = sl[j], sl[j + 1]
++                al = (tt - a) / max(bb - a, 1)
++                W[tt, j] = 1.0 - al; W[tt, j + 1] = al
++        def _expand(mat, Z):
++            """Z:[b,im,M,*,3] -> [b,im,t,*,3]，按时间轴(第2维)用 mat[t,M] 展开"""
++            out = torch.tensordot(mat.to(Z.dtype), Z, dims=([1], [2]))   # [t,b,im,*,3]
++            return out.permute(1, 2, 0, *range(3, out.dim())).contiguous()
++        if op in ("xyz", "xyzq"):
++            _refR = _refT = None
++            if op == "xyz" and self.use_time_info and time_info is not None:
++                # 参考帧用**精确时刻**解码（等价于"多解码 1 帧", 代价可忽略）
++                _Rall = self.cont_6d_to_rmat(motion_pred[..., :6])
++                _Tall = motion_pred[..., 6:9]
++                _bi = torch.arange(b, device=dev)[:, None]
++                _ii = torch.arange(im, device=dev)[None, :]
++                _refR = _Rall[_bi, _ii, time_info]
++                _refT = _Tall[_bi, _ii, time_info]
++            Xm = self._decode_mot(y, pts3d, _ti, refR=_refR, refT=_refT)
++            return _expand(W, Xm).to(_dt)
++        if op in ("geo", "bs"):
++            R = self.cont_6d_to_rmat(y[..., :6])
++            T = y[..., 6:9]
++            Rt = R.transpose(-2, -1)
++            Om_w = _so3_log(Rt[:, :, :-1] @ R[:, :, 1:])
++            Om_v = torch.einsum("...ij,...j->...i", Rt[:, :, :-1], T[:, :, 1:] - T[:, :, :-1])
++            Rs, Ts = [], []
++            for tt in range(t):
++                if tt <= sl[0]:
++                    m, u = 0, 0.0
++                elif tt >= sl[-1]:
++                    m, u = M - 2, 1.0
++                else:
++                    m = max(0, min(int(np.searchsorted(sl, tt, side="right")) - 1, M - 2))
++                    u = (tt - sl[m]) / max(sl[m + 1] - sl[m], 1)
++                if op == "geo":
++                    ew, ev = _se3_exp(Om_w[:, :, m] * u, Om_v[:, :, m] * u)
++                    Rc = R[:, :, m] @ ew
++                    Tc = torch.einsum("...ij,...j->...i", R[:, :, m], ev) + T[:, :, m]
++                else:
++                    uu = float(u)
++                    b0 = (1 - uu) ** 3 / 6.0
++                    b1 = (3 * uu ** 3 - 6 * uu ** 2 + 4) / 6.0
++                    b2 = (-3 * uu ** 3 + 3 * uu ** 2 + 3 * uu + 1) / 6.0
++                    b3 = uu ** 3 / 6.0
++                    w2 = 1.0 - b0; w3 = w2 - b1; w4 = b3
++                    mm = max(0, min(m, M - 4))
++                    Rc, Tc = R[:, :, mm], T[:, :, mm]
++                    for kk, ww in ((mm, w2), (mm + 1, w3), (mm + 2, w4)):
++                        if kk >= M - 1:
++                            continue
++                        ew, ev = _se3_exp(Om_w[:, :, kk] * ww, Om_v[:, :, kk] * ww)
++                        Tc = torch.einsum("...ij,...j->...i", Rc, ev) + Tc
++                        Rc = Rc @ ew
++                Rs.append(Rc); Ts.append(Tc)
++            Rg = torch.stack(Rs, 2); Tg = torch.stack(Ts, 2)
++            refR = refT = None
++            if self.use_time_info and time_info is not None:
++                _Rall = self.cont_6d_to_rmat(motion_pred[..., :6])
++                _Tall = motion_pred[..., 6:9]
++                _bi = torch.arange(b, device=dev)[:, None]
++                _ii = torch.arange(im, device=dev)[None, :]
++                refR = _Rall[_bi, _ii, time_info]
++                refT = _Tall[_bi, _ii, time_info]
++            return self._finish_from_RT(Rg, Tg, pts3d, refR, refT).to(_dt)
++        if op == "res":
++            _wp = os.environ.get("OMNIX_TRAJ_OP_W", "")
++            Wt = torch.as_tensor(np.load(_wp), device=dev, dtype=y.dtype) if _wp else W
++            y2 = _expand(Wt.to(dev), y)
++            return self._decode_mot(y2, pts3d, _ti).to(_dt)
++        return None
++
+     def transform_pts3d(self, pts3d, motion_pred, time_info=None):
+         """pts3d_traj generator"""
++        _op = os.environ.get("OMNIX_TRAJ_OP", "lin").lower()
++        if _op in ("xyz", "xyzq", "res", "geo", "bs"):
++            _r = self._op_traj(pts3d, motion_pred, time_info, _op)
++            if _r is not None:
++                if not globals().get("_OP_PRINTED"):
++                    globals()["_OP_PRINTED"] = True
++                    print("[traj-op] %s: motion%s -> traj%s" % (_op, tuple(motion_pred.shape), tuple(_r.shape)), flush=True)
++                return _r
+         b, im, t, h, w, _ = motion_pred.shape
++        _dq = os.environ.get("OMNIX_TRAJ_DUMPQ", "")
++        if _dq:
++            try:
++                _st = globals().setdefault("_DQ_ST", {"n": 0})
++                _c = _st["n"]; _st["n"] += 1
++                if h * w <= 8192:
++                    import numpy as _np
++                    _np.savez_compressed(
++                        "%s_c%04d.npz" % (_dq, _c),
++                        motion=motion_pred.detach().float().cpu().numpy(),
++                        pts3d=pts3d.detach().float().cpu().numpy(),
++                        time_info=None if time_info is None else time_info.detach().cpu().numpy(),
++                        qidx=None if _QBUF.get("idx") is None else _QBUF["idx"].detach().cpu().numpy(),
++                    )
++                    if _c < 3:
++                        print("[dumpq] c%04d motion=%s pts3d=%s tinfo=%s" % (
++                            _c, tuple(motion_pred.shape), tuple(pts3d.shape),
++                            None if time_info is None else tuple(time_info.shape)), flush=True)
++            except Exception as _e:
++                print("[dumpq] ERR", _e, flush=True)
+         
+         # Split rotation and translation
+         if motion_pred.shape[-1] == 9:
+@@ -209,38 +1174,96 @@
+             cont_6d = None
+             trans = motion_pred
+ 
+-        # Convert 6d to rotation matrix
+-        if cont_6d is not None:
+-            rmat = self.cont_6d_to_rmat(cont_6d)  # [b, im, t, h, w, 3, 3]
+-        
+-        # Normalize by reference time
++        import os as _os
++        _mf = _os.environ.get("OMNIX_TRAJ_MATRIX_FREE", "0") == "1"
++
++        if _mf and cont_6d is not None and time_info is not None:
++            # ---- matrix-free: P_t = R_t R_r^T P + u_t - u_r, 列向量形式 ----
++            b_, im_, t_ = cont_6d.shape[:3]
++            xs, ys, zs = self._rot_cols(cont_6d)          # each [b,im,t,h,w,3]
++            bidx = torch.arange(b_, device=cont_6d.device)[:, None]
++            iidx = torch.arange(im_, device=cont_6d.device)[None, :]
++            xr = xs[bidx, iidx, time_info]                # [b,im,h,w,3]
++            yr = ys[bidx, iidx, time_info]
++            zr = zs[bidx, iidx, time_info]
++            # p_r = R_r^T P = (P.x_r, P.y_r, P.z_r)
++            p0 = (pts3d * xr).sum(-1, keepdim=True)       # [b,im,h,w,1]
++            p1 = (pts3d * yr).sum(-1, keepdim=True)
++            p2 = (pts3d * zr).sum(-1, keepdim=True)
++            trans_ref = trans[bidx, iidx, time_info]      # [b,im,h,w,3]
++            tr = (trans - trans_ref.unsqueeze(2))
++            out = (p0.unsqueeze(2) * xs + p1.unsqueeze(2) * ys + p2.unsqueeze(2) * zs) + tr
++            return out
++
++        # r1326: 沿时间轴分块，避免一次构造 [b,im,t,h,w,3,3] 的旋转矩阵（普通张量的 9 倍）
++        # 以及 matmul 再申请一份同样大的。数值**完全相同**，只是把 t 切成若干段。
++        import os as _os2
++        try:
++            _tchunk = int(_os2.environ.get("OMNIX_TRAJ_TCHUNK", "0") or 0)
++        except Exception:
++            _tchunk = 0
++
++        # 参考时刻归一化（只用 trans 与单帧 rmat，体量很小）
++        rmat_ref_inv = None
+         if time_info is not None:
+-            # Extract reference frame at time_info
+             batch_idx = torch.arange(b, device=motion_pred.device)[:, None]
+             im_idx = torch.arange(im, device=motion_pred.device)[None, :]
+-            
+-            if cont_6d is not None:
+-                rmat_ref = rmat[batch_idx, im_idx, time_info]  # [b, im, h, w, 3, 3]
+             trans_ref = trans[batch_idx, im_idx, time_info]  # [b, im, h, w, 3]
+-            
+-            # Normalize: R_norm = R @ R_ref^T, T_norm = T - T_ref
+             if cont_6d is not None:
+-                rmat_ref_inv = rmat_ref.transpose(-2, -1).unsqueeze(2)  # [b, im, 1, h, w, 3, 3]
+-                rmat = torch.matmul(rmat, rmat_ref_inv)
++                # 从 cont_6d 中按 (b,im) 取出参考帧的 6d 向量，再转成旋转矩阵。
++                # 等价于原实现里的 rmat[batch_idx, im_idx, time_info]，但不构造全时间 rmat。
++                _ref6d = cont_6d[batch_idx, im_idx, time_info]     # [b, im, h, w, 6]
++                _rref = self.cont_6d_to_rmat(_ref6d)               # [b, im, h, w, 3, 3]
++                rmat_ref_inv = _rref.transpose(-2, -1).unsqueeze(2)  # [b, im, 1, h, w, 3, 3]
+             trans = trans - trans_ref.unsqueeze(2)
+-        
+-        # Expand pts3d along time dimension
+-        pts3d_expanded = pts3d.unsqueeze(2).expand(b, im, t, h, w, 3)
+-        
+-        # Apply rotation and translation
+-        if cont_6d is not None:
+-            pts3d_rotated = torch.einsum('...ij,...j->...i', rmat, pts3d_expanded)
+-            pts3d_traj = pts3d_rotated + trans
+-        else:
+-            pts3d_traj = pts3d_expanded + trans
+-        
++
++        def _apply_t(t0, t1):
++            _tc = t1 - t0
++            _pe = pts3d.unsqueeze(2).expand(b, im, _tc, h, w, 3)
++            _tr = trans[:, :, t0:t1]
++            if cont_6d is not None:
++                _r = self.cont_6d_to_rmat(cont_6d[:, :, t0:t1])
++                if rmat_ref_inv is not None:
++                    _r = torch.matmul(_r, rmat_ref_inv)
++                _out = torch.einsum('...ij,...j->...i', _r, _pe)
++                del _r, _pe
++                return _out + _tr
++            return _pe + _tr
++
++        if _tchunk > 0 and t > _tchunk:
++            _parts = []
++            for _t0 in range(0, t, _tchunk):
++                _t1 = min(_t0 + _tchunk, t)
++                _parts.append(_apply_t(_t0, _t1))
++                if torch.cuda.is_available():
++                    torch.cuda.empty_cache()
++            pts3d_traj = torch.cat(_parts, dim=2)
++            del _parts
++        _dq2 = os.environ.get("OMNIX_TRAJ_DUMPQ", "")
++        if _dq2 and motion_pred.shape[3] * motion_pred.shape[4] <= 8192:
++            try:
++                _st2 = globals().setdefault("_DQ_ST2", {"n": 0})
++                _c2 = _st2["n"]; _st2["n"] += 1
++                _np2 = __import__("numpy")
++                _np2.savez_compressed("%s_dyn%04d.npz" % (_dq2, _c2),
++                                      traj=pts3d_traj.detach().float().cpu().numpy())
++            except Exception as _e:
++                print("[dumpdyn] ERR", _e, flush=True)
++        if "pts3d_traj" not in locals():
++            pts3d_traj = _apply_t(0, t)
+         return pts3d_traj
+         
++    def _rot_cols(self, cont_6d, eps=1e-3):
++        """6D -> 三个正交列向量 (x, y, z), 避免物化 3x3 矩阵。与 cont_6d_to_rmat 完全一致。"""
++        x1 = cont_6d[..., 0:3]
++        y1 = cont_6d[..., 3:6]
++        x = x1 / torch.clamp(torch.norm(x1, dim=-1, keepdim=True), min=eps)
++        proj = (y1 * x).sum(dim=-1, keepdim=True) * x
++        u2 = y1 - proj
++        y = u2 / torch.clamp(torch.norm(u2, dim=-1, keepdim=True), min=eps)
++        z = torch.cross(x, y, dim=-1)
++        return x, y, z
++
+     def cont_6d_to_rmat(self, cont_6d, eps=1e-3):
+         """:param cont_6d: 6d vector (*, 6) -> rotation matrix (*, 3, 3)"""
+         x1 = cont_6d[..., 0:3]
+@@ -281,6 +1304,32 @@
+         """
+         b, im, h, w, num_level, _ = attn_weight.shape
+         hp, wp = value_list[0].shape[2:4]
++        # r323: 分块/流式稠密基线 —— 按源帧(im)分块, 避免一次性物化整个 [b*im, H*W, C]
++        _chunk = int(os.environ.get("OMNIX_TRAJ_SRC_CHUNK", "0") or 0)
++        if 0 < _chunk < im:
++            _outs = []
++            for _s0 in range(0, im, _chunk):
++                _s1 = min(_s0 + _chunk, im)
++                _outs.append(self.msdeform_attention_weighted_cuda(
++                    [v[:, _s0:_s1] for v in value_list],
++                    attn_offset[:, _s0:_s1], attn_weight[:, _s0:_s1], num_time))
++            return torch.cat(_outs, dim=1)
++        # r284: 查询像素稀疏采样 —— 子集做在采样"之前"（原 QUERY_ONLY 在采样之后，无加速）。
++        # 采样坐标用原像素网格 x/(W-1)、y/(H-1)，不重建网格；offsets/weights 按像素 gather。
++        _ref_override = None
++        if (os.environ.get("OMNIX_TRAJ_PIXEL_SPARSE", "0") == "1"):
++            _pidx = _QBUF.get("idx")
++            if _pidx is not None and int(_pidx.numel()) > 0 and int(_pidx.numel()) < h * w:
++                _idx = _pidx.to(attn_weight.device).to(torch.long)
++                _N = int(_idx.numel())
++                _H0, _W0 = h, w
++                _rx = (_idx % _W0).float() / max(_W0 - 1, 1)
++                _ry = (_idx // _W0).float() / max(_H0 - 1, 1)
++                attn_offset = attn_offset.reshape(b, im, _H0 * _W0, num_level, self.num_point, 2).index_select(2, _idx).reshape(b, im, 1, _N, num_level, self.num_point, 2)
++                attn_weight = attn_weight.reshape(b, im, _H0 * _W0, num_level, self.num_point).index_select(2, _idx).reshape(b, im, 1, _N, num_level, self.num_point)
++                h, w = 1, _N
++                _ref_override = torch.stack([_rx, _ry], dim=-1).view(1, _N, 1, 2)[:, :, None, :, None, :]
++                _SPARSE_DONE["v"] = True
+         device = value_list[0].device
+         c_total = value_list[0].shape[-1]
+         
+@@ -289,16 +1338,25 @@
+         # ==========================================
+         
+         # [B*im, H*W, 1, L, P, 2]
+-        attn_offset = attn_offset.view(b*im, h*w, 1, num_level, self.num_point, 2) 
+-        attn_weight = attn_weight.view(b*im, h*w, 1, num_level, self.num_point)
++        attn_offset = attn_offset.reshape(b*im, h*w, 1, num_level, self.num_point, 2)
++        attn_weight = attn_weight.reshape(b*im, h*w, 1, num_level, self.num_point)
+ 
+-        grid_y, grid_x = torch.meshgrid(
+-            torch.linspace(0, 1, h, device=device),
+-            torch.linspace(0, 1, w, device=device),
+-            indexing='ij'
+-        )
+-        reference_points = torch.stack([grid_x, grid_y], dim=-1).view(1, h * w, 1, 2)
+-        reference_points = reference_points[:, :, None, :, None, :] 
++        if _ref_override is not None:
++            reference_points = _ref_override
++        else:
++            if _TILE.get("on"):
++                _H, _W = int(_TILE["H"]), int(_TILE["W"])
++                _ys = (_TILE["y0"] + torch.arange(h, device=device)).float() / max(_H - 1, 1)
++                _xs = (_TILE["x0"] + torch.arange(w, device=device)).float() / max(_W - 1, 1)
++                grid_y, grid_x = torch.meshgrid(_ys, _xs, indexing='ij')
++            else:
++                grid_y, grid_x = torch.meshgrid(
++                    torch.linspace(0, 1, h, device=device),
++                    torch.linspace(0, 1, w, device=device),
++                    indexing='ij'
++                )
++            reference_points = torch.stack([grid_x, grid_y], dim=-1).view(1, h * w, 1, 2)
++            reference_points = reference_points[:, :, None, :, None, :]
+ 
+         input_spatial_shapes = torch.tensor([[hp, wp]] * num_level, dtype=torch.float32, device=device)
+         offset_normalizer = torch.stack([input_spatial_shapes[:, 1], input_spatial_shapes[:, 0]], dim=-1)
+@@ -313,7 +1371,7 @@
+             input_spatial_shapes_int.new_zeros((1,)),
+             input_spatial_shapes_int.prod(1).cumsum(0)[:-1]
+         ))
+-        im2col_step = 2
++        im2col_step = int(os.environ.get("OMNIX_MSDA_STEP", "2"))
+ 
+         # ==========================================
+         # 2. 准备 Value (Flatten Level, 保持 C_total)
+@@ -332,30 +1390,32 @@
+         # 注意：这里我们按照原始形状预分配，避免最后 cat 产生显存峰值
+         output = torch.empty(b, im, h, w, c_total, dtype=value_list[0].dtype, device=device)
+         
+-        # 循环处理 channel
+-        for start_idx in range(0, c_total, MAX_CHANNEL_CHUNK):
+-            end_idx = min(start_idx + MAX_CHANNEL_CHUNK, c_total)
+-            
+-            # 切片 (Slicing creates a view, low overhead)
+-            value_chunk = value_flat[..., start_idx:end_idx].unsqueeze(2).contiguous()
+-            
+-            with torch.cuda.amp.autocast(enabled=False):
+-                # num_head=1, channels=chunk_size
+-                # 显存消耗极小，只计算当前 chunk
+-                out_chunk = MSDeformAttnFunction.apply(
+-                    value_chunk.float(),
+-                    input_spatial_shapes_int,
+-                    level_start_index,
+-                    sampling_locations.float(), # Shared! No copy!
+-                    attn_weight.float(),        # Shared! No copy!
+-                    im2col_step
++        # 采样位置/权重与 channel 无关: 提到循环外只转换一次(原实现每 chunk 重复转换)
++        _sampling_loc_f = sampling_locations.float()
++        _attn_w_f = attn_weight.float()
++
++        # 循环处理：先沿帧分块（r683：S=32 时 value 的全分辨率×帧数是显存瓶颈），再沿 channel 分块
++        _FCH = int(os.environ.get("OMNIX_MSDA_FRAME_CHUNK", "4"))
++        out_flat = output.reshape(b * im, h, w, c_total)
++        val_flat2 = value_flat                                  # [(b im), (hp wp), C]
++        for f0 in range(0, b * im, _FCH):
++            f1 = min(f0 + _FCH, b * im)
++            vf = val_flat2[f0:f1]
++            sl = _sampling_loc_f[f0:f1]
++            aw = _attn_w_f[f0:f1]
++            for start_idx in range(0, c_total, MAX_CHANNEL_CHUNK):
++                end_idx = min(start_idx + MAX_CHANNEL_CHUNK, c_total)
++                value_chunk = vf[..., start_idx:end_idx].unsqueeze(2).contiguous()
++                with torch.cuda.amp.autocast(enabled=False):
++                    out_chunk = MSDeformAttnFunction.apply(
++                        value_chunk.float(),
++                        input_spatial_shapes_int,
++                        level_start_index,
++                        sl, aw,
++                        im2col_step,
++                    )
++                out_flat[f0:f1, ..., start_idx:end_idx] = rearrange(
++                    out_chunk.to(value_list[0].dtype),
++                    "(bf) (h w) c -> bf h w c", bf=f1 - f0, h=h, w=w
+                 )
+-            
+-            # 转换类型并写回预分配的 Tensor
+-            # Out_chunk: [(b im) (h w) C_chunk] -> reshaped -> [b im h w C_chunk]
+-            output[..., start_idx:end_idx] = rearrange(
+-                out_chunk.to(value_list[0].dtype), 
+-                "(b im) (h w) c -> b im h w c", b=b, im=im, h=h, w=w
+-            )
+-
+-        return output
+\ No newline at end of file
++        return output
